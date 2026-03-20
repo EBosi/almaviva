@@ -6,9 +6,13 @@ that we can later connect to a real FASTQ parser and benchmark harness.
 
 from __future__ import annotations
 
+import gzip
+from collections import Counter
 from pathlib import Path
+import re
 
-from .models import DatasetProfile, DatasetWarning
+from .config import DEFAULT_FASTQ_SAMPLE_READS, DEFAULT_TAIL_WINDOW
+from .models import DatasetProfile, DatasetWarning, ReadSummary
 
 FASTQ_SUFFIXES = (
     ".fastq",
@@ -16,6 +20,7 @@ FASTQ_SUFFIXES = (
     ".fastq.gz",
     ".fq.gz",
 )
+PAIR_PATTERN = re.compile(r"(.+?)[._-][Rr]([12])(?:[._-]|$)")
 
 
 def find_fastq_files(input_path: str | Path) -> list[Path]:
@@ -31,18 +36,170 @@ def find_fastq_files(input_path: str | Path) -> list[Path]:
     )
 
 
+def _sample_name_and_direction(file_path: Path) -> tuple[str, str] | None:
+    match = PAIR_PATTERN.search(file_path.name)
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _open_fastq(path: Path):
+    if path.name.endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return path.open("rt", encoding="utf-8", errors="replace")
+
+
+def _guess_quality_encoding(quality_ascii_min: int, quality_ascii_max: int) -> str:
+    if quality_ascii_min < 33:
+        return "unknown"
+    if quality_ascii_min < 59:
+        return "phred33"
+    if quality_ascii_max > 74:
+        return "phred64"
+    return "phred33"
+
+
+def _percentile(values: list[int], percentile: float) -> float:
+    if not values:
+        return 0.0
+    sorted_values = sorted(values)
+    rank = int(round((len(sorted_values) - 1) * percentile))
+    return float(sorted_values[max(0, min(rank, len(sorted_values) - 1))])
+
+
+def _is_binned_quality(summaries: list[ReadSummary]) -> bool:
+    if not summaries:
+        return False
+    quality_value_counts = [summary.quality_value_count for summary in summaries]
+    if not quality_value_counts:
+        return False
+    return max(quality_value_counts) <= 8
+
+
+def _sample_read_summary(file_paths: list[Path], *, sample_reads: int) -> ReadSummary | None:
+    if not file_paths:
+        return None
+
+    length_counts: Counter[int] = Counter()
+    length_min: int | None = None
+    length_max: int | None = None
+    quality_ascii_min: int | None = None
+    quality_ascii_max: int | None = None
+    sampled_reads_total = 0
+    quality_sum = 0.0
+    quality_bases = 0
+    tail_quality_sum = 0.0
+    tail_quality_bases = 0
+    cycle_quality_sums: list[float] = []
+    cycle_quality_counts: list[int] = []
+    cycle_quality_values: list[list[int]] = []
+    observed_quality_values: set[int] = set()
+
+    for file_path in file_paths:
+        reads_from_file = 0
+        with _open_fastq(file_path) as handle:
+            while True:
+                header = handle.readline()
+                if not header:
+                    break
+                sequence = handle.readline().rstrip("\n")
+                plus = handle.readline()
+                quality = handle.readline().rstrip("\n")
+
+                if not plus or len(sequence) != len(quality):
+                    raise ValueError(f"Malformed FASTQ record detected in {file_path}")
+
+                read_length = len(sequence)
+                length_counts[read_length] += 1
+                length_min = read_length if length_min is None else min(length_min, read_length)
+                length_max = read_length if length_max is None else max(length_max, read_length)
+                sampled_reads_total += 1
+                reads_from_file += 1
+
+                for symbol in quality:
+                    value = ord(symbol)
+                    observed_quality_values.add(value)
+                    quality_ascii_min = value if quality_ascii_min is None else min(
+                        quality_ascii_min, value
+                    )
+                    quality_ascii_max = value if quality_ascii_max is None else max(
+                        quality_ascii_max, value
+                    )
+                    quality_sum += value
+                    quality_bases += 1
+
+                for index, symbol in enumerate(quality):
+                    while len(cycle_quality_sums) <= index:
+                        cycle_quality_sums.append(0.0)
+                        cycle_quality_counts.append(0)
+                        cycle_quality_values.append([])
+                    cycle_quality_sums[index] += ord(symbol)
+                    cycle_quality_counts[index] += 1
+                    cycle_quality_values[index].append(ord(symbol))
+
+                tail = quality[-DEFAULT_TAIL_WINDOW:] if quality else ""
+                for symbol in tail:
+                    tail_quality_sum += ord(symbol)
+                    tail_quality_bases += 1
+
+                if reads_from_file >= sample_reads:
+                    break
+
+    if not length_counts or length_min is None or length_max is None:
+        return None
+
+    if quality_ascii_min is None or quality_ascii_max is None:
+        quality_ascii_min = 0
+        quality_ascii_max = 0
+
+    quality_encoding = _guess_quality_encoding(quality_ascii_min, quality_ascii_max)
+    quality_offset = 33 if quality_encoding == "phred33" else 64 if quality_encoding == "phred64" else 0
+    mean_quality = (quality_sum / quality_bases) - quality_offset if quality_bases else 0.0
+    tail_mean_quality = (
+        (tail_quality_sum / tail_quality_bases) - quality_offset if tail_quality_bases else 0.0
+    )
+    cycle_mean_quality = [
+        (quality_sum / count) - quality_offset
+        for quality_sum, count in zip(cycle_quality_sums, cycle_quality_counts, strict=True)
+        if count
+    ]
+    cycle_quality_p25 = [
+        _percentile(values, 0.25) - quality_offset for values in cycle_quality_values if values
+    ]
+
+    return ReadSummary(
+        file_count=len(file_paths),
+        sampled_reads=sampled_reads_total,
+        length_min=length_min,
+        length_max=length_max,
+        length_mode=length_counts.most_common(1)[0][0],
+        quality_ascii_min=quality_ascii_min,
+        quality_ascii_max=quality_ascii_max,
+        quality_encoding=quality_encoding,
+        quality_value_count=len(observed_quality_values),
+        mean_quality=mean_quality,
+        tail_mean_quality=tail_mean_quality,
+        cycle_mean_quality=cycle_mean_quality,
+        cycle_quality_p25=cycle_quality_p25,
+    )
+
+
 def infer_profile(
     input_path: str | Path,
     *,
     primers_already_trimmed: bool = False,
+    sample_reads: int = DEFAULT_FASTQ_SAMPLE_READS,
 ) -> DatasetProfile:
     fastq_files = find_fastq_files(input_path)
     if not fastq_files:
         raise ValueError("No FASTQ files found in the input directory.")
 
-    forward_files = [path for path in fastq_files if "_R1" in path.name or "_r1" in path.name]
-    reverse_files = [path for path in fastq_files if "_R2" in path.name or "_r2" in path.name]
+    parsed_pairs = [(path, _sample_name_and_direction(path)) for path in fastq_files]
+    forward_files = [path for path, parsed in parsed_pairs if parsed and parsed[1] == "1"]
+    reverse_files = [path for path, parsed in parsed_pairs if parsed and parsed[1] == "2"]
     paired = bool(forward_files and reverse_files)
+    sample_names = sorted({parsed[0] for _, parsed in parsed_pairs if parsed is not None})
+    pairing_complete = paired and len(forward_files) == len(reverse_files)
 
     warnings: list[DatasetWarning] = []
     if len(forward_files) != len(reverse_files):
@@ -61,18 +218,40 @@ def infer_profile(
             )
         )
 
-    # Length detection is a placeholder until the streaming FASTQ parser lands.
-    # We keep these values explicit so the CLI and report format are already stable.
+    forward_summary = _sample_read_summary(forward_files, sample_reads=sample_reads)
+    reverse_summary = _sample_read_summary(reverse_files, sample_reads=sample_reads)
+    summaries = [item for item in [forward_summary, reverse_summary] if item is not None]
+
+    if summaries:
+        read_length_min = min(item.length_min for item in summaries)
+        read_length_max = max(item.length_max for item in summaries)
+        quality_encodings = {item.quality_encoding for item in summaries}
+        quality_encoding = quality_encodings.pop() if len(quality_encodings) == 1 else "mixed"
+        quality_binned = _is_binned_quality(summaries)
+    else:
+        read_length_min = 0
+        read_length_max = 0
+        quality_encoding = None
+        quality_binned = False
+
     profile = DatasetProfile(
-        sample_count=max(len(forward_files), len(reverse_files), len(fastq_files)),
+        sample_count=(
+            len(sample_names)
+            if sample_names
+            else max(len(forward_files), len(reverse_files), len(fastq_files))
+        ),
         forward_read_count=len(forward_files),
         reverse_read_count=len(reverse_files),
         paired=paired,
-        read_length_min=0,
-        read_length_max=0,
-        quality_binned=False,
+        read_length_min=read_length_min,
+        read_length_max=read_length_max,
+        sample_names=sample_names,
+        pairing_complete=pairing_complete,
+        quality_encoding=quality_encoding,
+        forward_summary=forward_summary,
+        reverse_summary=reverse_summary,
+        quality_binned=quality_binned,
         primers_already_trimmed=primers_already_trimmed,
         warnings=warnings,
     )
     return profile
-

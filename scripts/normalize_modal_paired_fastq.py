@@ -19,6 +19,12 @@ def _open_text(path: Path, mode: str) -> TextIO:
     return path.open(mode, encoding="utf-8")
 
 
+def _temporary_output_path(path: Path) -> Path:
+    if path.suffix == ".gz":
+        return path.with_name(path.stem + ".tmp.gz")
+    return path.with_name(path.name + ".tmp")
+
+
 def _iter_fastq(path: Path) -> Iterator[FastqRecord]:
     with _open_text(path, "r") as handle:
         while True:
@@ -54,7 +60,11 @@ def _write_filtered(
 ) -> tuple[int, int]:
     kept = 0
     total = 0
-    with _open_text(forward_out, "w") as f_out, _open_text(reverse_out, "w") as r_out:
+    forward_out.parent.mkdir(parents=True, exist_ok=True)
+    reverse_out.parent.mkdir(parents=True, exist_ok=True)
+    forward_tmp = _temporary_output_path(forward_out)
+    reverse_tmp = _temporary_output_path(reverse_out)
+    with _open_text(forward_tmp, "w") as f_out, _open_text(reverse_tmp, "w") as r_out:
         for forward_record, reverse_record in zip(_iter_fastq(forward_in), _iter_fastq(reverse_in), strict=True):
             total += 1
             forward_seq = forward_record[1].rstrip()
@@ -64,6 +74,8 @@ def _write_filtered(
             kept += 1
             f_out.writelines(forward_record)
             r_out.writelines(reverse_record)
+    forward_tmp.replace(forward_out)
+    reverse_tmp.replace(reverse_out)
     return kept, total
 
 

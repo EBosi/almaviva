@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
-from .benchmark import run_benchmark
 from .config import DEFAULT_MINIMUM_OVERLAP
 from .models import AssayContext
 from .qc import infer_profile
 from .reporting import (
-    render_benchmark_text,
     render_diagnose_text,
     render_evaluation_text,
     render_json,
@@ -40,14 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_shared_input_arguments(recommend)
     _add_recommend_arguments(recommend)
 
-    benchmark = subparsers.add_parser(
-        "benchmark",
-        help="Benchmark Almaviva against a fixed legacy baseline.",
-    )
-    _add_shared_input_arguments(benchmark)
-    _add_benchmark_arguments(benchmark)
-
-    for command_parser in (diagnose, recommend, benchmark):
+    for command_parser in (diagnose, recommend):
         _add_assay_arguments(command_parser)
     return parser
 
@@ -104,36 +94,6 @@ def _add_recommend_arguments(parser: argparse.ArgumentParser) -> None:
         "--amplicon-length",
         type=int,
         help="Known amplicon length used to estimate paired-end overlap.",
-    )
-
-
-def _add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--minimum-overlap",
-        type=int,
-        default=DEFAULT_MINIMUM_OVERLAP,
-        help="Minimum desired overlap for paired-end reads.",
-    )
-    parser.add_argument(
-        "-l",
-        "--amplicon-length",
-        type=int,
-        help="Known amplicon length used to estimate paired-end overlap.",
-    )
-    parser.add_argument(
-        "--dada2-results",
-        type=Path,
-        help="CSV, TSV, or JSON file containing observed DADA2 outcomes for parameter sets.",
-    )
-    parser.add_argument(
-        "--dada2-asvs",
-        type=Path,
-        help="CSV, TSV, or JSON file containing observed ASV sequences for parameter sets.",
-    )
-    parser.add_argument(
-        "--ground-truth",
-        type=Path,
-        help="CSV, TSV, or JSON file containing expected true ASV sequences.",
     )
 
 
@@ -215,21 +175,6 @@ def run_recommend(args: argparse.Namespace) -> str:
     return render_recommend_text(profile, recommendations, evaluation)
 
 
-def run_benchmark_command(args: argparse.Namespace) -> str:
-    payload = run_benchmark(
-        args.input,
-        minimum_overlap=args.minimum_overlap,
-        primers_already_trimmed=args.primers_already_trimmed,
-        assay=_build_assay_context(args),
-        dada2_results_path=args.dada2_results,
-        ground_truth_path=args.ground_truth,
-        dada2_asvs_path=args.dada2_asvs,
-    )
-    if args.json:
-        return json.dumps(payload, indent=2)
-    return render_benchmark_text(payload)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -237,8 +182,6 @@ def main(argv: list[str] | None = None) -> int:
         output = run_diagnose(args)
     elif args.command == "recommend":
         output = run_recommend(args)
-    elif args.command == "benchmark":
-        output = run_benchmark_command(args)
     else:
         parser.error(f"Unknown command: {args.command}")
         return 2

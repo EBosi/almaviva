@@ -8,3 +8,21 @@ dist/
 htmlcov/
 coverage.xml
 
+benchmark_runs/
+benchmark_monitor/
+benchmark_supervisor/
+benchmark_external/
+manuscript/
+tests/sequences/
+scripts/aggregate_mockrobiota_benchmark.py
+scripts/benchmark_dada2_pipeline.sh
+scripts/benchmark_params.example.tsv
+scripts/derive_asv_truth_from_full_length.py
+scripts/monitor_mockrobiota_batch.py
+scripts/monitor_mockrobiota_supervisor.py
+scripts/prefetch_mockrobiota_reads.py
+scripts/run_mockrobiota_batch.py
+scripts/run_mockrobiota_benchmark.py
+scripts/run_mockrobiota_supervisor.py
+scripts/start_mockrobiota_offline_batch.sh
+scripts/status_mockrobiota_offline_batch.sh

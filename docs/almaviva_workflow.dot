@@ -1,0 +1,59 @@
+digraph almaviva_workflow {
+  graph [
+    rankdir=LR,
+    bgcolor="white",
+    pad="0.2",
+    nodesep="0.45",
+    ranksep="0.7"
+  ];
+
+  node [
+    shape=box,
+    style="rounded,filled",
+    fontname="Helvetica",
+    fontsize=11,
+    color="#233447",
+    penwidth=1.2,
+    fillcolor="#f7f5ef",
+    margin="0.16,0.10"
+  ];
+
+  edge [
+    color="#233447",
+    penwidth=1.1,
+    arrowsize=0.8
+  ];
+
+  input [label="FASTQ / FASTQ.GZ input\npaired-end or single-end", fillcolor="#e8f1f8"];
+  discover [label="File discovery and naming check\nsample IDs, R1/R2 pairing", fillcolor="#edf4e4"];
+  profile [label="QC profiling\nread lengths, quality encoding,\nmean quality, tail quality,\nper-cycle mean and p25", fillcolor="#edf4e4"];
+  assay [label="Assay context\nprimers + amplicon length\noptional user input", fillcolor="#fff0d9"];
+  recommend [label="Recommendation engine\nbalanced / strict_quality /\nhigh_retention", fillcolor="#fcebdc"];
+  evaluate [label="User parameter evaluation\ntrim/maxEE diagnostics,\noverlap, retention, verdict", fillcolor="#fcebdc"];
+  report [label="Text / JSON reporting\nprofile + recommendations\n+ optional evaluation", fillcolor="#e8f1f8"];
+
+  subgraph cluster_cli {
+    label="CLI surface";
+    color="#b8c4cf";
+    style="rounded,dashed";
+    fontname="Helvetica";
+    fontsize=11;
+
+    diagnose_cmd [label="almaviva diagnose", fillcolor="#ffffff"];
+    recommend_cmd [label="almaviva recommend", fillcolor="#ffffff"];
+  }
+
+  input -> discover;
+  discover -> profile;
+  assay -> recommend;
+  assay -> evaluate;
+  profile -> recommend;
+  profile -> evaluate;
+  profile -> report;
+  recommend -> report;
+  evaluate -> report;
+
+  diagnose_cmd -> profile [style=dashed];
+  recommend_cmd -> recommend [style=dashed];
+  recommend_cmd -> evaluate [style=dashed];
+}

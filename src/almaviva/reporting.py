@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from .models import DatasetProfile, EvaluationResult, ReadSummary, Recommendation
+from .models import DatasetProfile, EvaluationResult, ReadSummary, Recommendation, selection_summary
 
 
 def _render_read_summary(label: str, summary: ReadSummary | None) -> list[str]:
@@ -36,10 +36,14 @@ def render_diagnose_text(profile: DatasetProfile) -> str:
         f"  reverse files: {profile.reverse_read_count}",
         f"  read length range: {profile.read_length_min}-{profile.read_length_max}",
         f"  quality encoding: {profile.quality_encoding or 'unknown'}",
+        f"  quality profile: {profile.quality_profile_type}",
         f"  primers already trimmed: {'yes' if profile.primers_already_trimmed else 'no'}",
     ]
     if profile.assay is not None:
         lines.append("Assay context")
+        lines.append(f"  marker: {profile.assay.marker_type}")
+        lines.append(f"  length used for overlap (input coordinates): {profile.assay.overlap_length}")
+        lines.append(f"  primer bases subtracted from supplied length: {profile.assay.primer_bases_removed}")
         lines.append(f"  forward primer: {profile.assay.forward_primer or 'unknown'}")
         lines.append(f"  reverse primer: {profile.assay.reverse_primer or 'unknown'}")
         lines.append(
@@ -64,8 +68,10 @@ def render_evaluation_text(evaluation: EvaluationResult) -> str:
             f"F={evaluation.forward_max_expected_error} "
             f"R={evaluation.reverse_max_expected_error}"
         ),
-        f"  length retention: {evaluation.estimated_retention:.1%}",
-        f"  effective retention: {evaluation.effective_retention:.1%}",
+        (f"  sampled paired filter retention: {evaluation.estimated_retention:.1%}"
+         if evaluation.retention_diagnostics.get("model") == "empirical_paired_v1"
+         else f"  length retention: {evaluation.estimated_retention:.1%}"),
+        f"  estimated post-filter retention: {evaluation.effective_retention:.1%}",
         f"  overlap: {evaluation.estimated_overlap if evaluation.estimated_overlap is not None else 'unknown'}",
         f"  merge risk: {evaluation.merge_risk}",
         f"  error pressure: {evaluation.expected_error_pressure:.2f}",
@@ -77,11 +83,46 @@ def render_evaluation_text(evaluation: EvaluationResult) -> str:
         ),
         f"  score: {evaluation.score:.2f}",
         f"  verdict: {evaluation.quality_verdict}",
+        f"  eligibility: {evaluation.eligibility}",
+        f"  exclusion reasons: {', '.join(evaluation.exclusion_reasons) or 'none'}",
+        f"  complete score components: {evaluation.score_components}",
     ]
     if evaluation.warnings:
         lines.append("  warnings:")
         for warning in evaluation.warnings:
             lines.append(f"    - {warning}")
+    if evaluation.comparison:
+        lines.append("  comparison to built-in recommendations:")
+        lines.append(
+            "    "
+            f"rank_if_included={evaluation.comparison.get('rank_if_included', 'unknown')}/"
+            f"{evaluation.comparison.get('recommendation_count', 'unknown') + 1 if evaluation.comparison.get('recommendation_count') is not None else 'unknown'}"
+        )
+        if evaluation.comparison.get("best_mode") is not None:
+            lines.append(
+                "    "
+                f"best_mode={evaluation.comparison['best_mode']} "
+                f"score_delta_vs_best={evaluation.comparison.get('score_delta_vs_best', 'unknown')}"
+            )
+        if evaluation.comparison.get("closest_mode") is not None:
+            trim_delta = evaluation.comparison.get("trim_delta_vs_closest", {})
+            ee_delta = evaluation.comparison.get("max_ee_delta_vs_closest", {})
+            lines.append(
+                "    "
+                f"closest_mode={evaluation.comparison['closest_mode']} "
+                f"score_delta_vs_closest={evaluation.comparison.get('score_delta_vs_closest', 'unknown')}"
+            )
+            lines.append(
+                "    "
+                f"delta_vs_closest trim=F{trim_delta.get('forward', 'unknown')}/R{trim_delta.get('reverse', 'unknown')} "
+                f"maxEE=F{ee_delta.get('forward', 'unknown')}/R{ee_delta.get('reverse', 'unknown')}"
+            )
+        outranked_by = evaluation.comparison.get("outranked_by")
+        if outranked_by:
+            lines.append(f"    outranked_by={', '.join(outranked_by)}")
+        outperforms = evaluation.comparison.get("outperforms")
+        if outperforms:
+            lines.append(f"    outperforms={', '.join(outperforms)}")
     return "\n".join(lines)
 
 
@@ -93,19 +134,29 @@ def render_recommend_text(
     lines = [render_diagnose_text(profile), "", "Recommendations"]
     if evaluation is not None:
         lines = [render_diagnose_text(profile), "", render_evaluation_text(evaluation), "", "Recommendations"]
+    selection = selection_summary(recommendations)
+    lines.append(f"  selection status: {selection['status']}")
+    lines.append(f"  selected mode: {selection['selected_mode'] or 'none'}")
     for recommendation in recommendations:
+        robust = recommendation.diagnostics.get("robustness")
         lines.extend(
             [
                 f"  {recommendation.mode}",
+                f"    eligibility: {recommendation.eligibility}",
+                f"    exclusion reasons: {', '.join(recommendation.exclusion_reasons) or 'none'}",
+                f"    complete score components: {recommendation.score_components}",
                 f"    trim: F={recommendation.forward_trim} R={recommendation.reverse_trim}",
                 (
                     "    maxEE: "
                     f"F={recommendation.forward_max_expected_error} "
                     f"R={recommendation.reverse_max_expected_error}"
                 ),
-                f"    length retention: {recommendation.estimated_retention:.1%}",
-                f"    effective retention: {recommendation.effective_retention:.1%}",
-                f"    overlap: {recommendation.estimated_overlap}",
+                (f"    mean sample filter retention: {recommendation.estimated_retention:.1%}"
+                 if robust else f"    sampled paired filter retention: {recommendation.estimated_retention:.1%}"
+                 if recommendation.diagnostics.get("retention", {}).get("model") == "empirical_paired_v1"
+                 else f"    length retention: {recommendation.estimated_retention:.1%}"),
+                f"    estimated post-filter retention: {recommendation.effective_retention:.1%}",
+                f"    overlap: {recommendation.estimated_overlap if recommendation.estimated_overlap is not None else 'unknown'}",
                 (
                     "    overlap margin: "
                     f"{recommendation.overlap_margin if recommendation.overlap_margin is not None else 'unknown'}"
@@ -126,6 +177,9 @@ def render_recommend_text(
                 f"    why: {recommendation.rationale}",
             ]
         )
+        if robust:
+            lines.append(f"    worst sample retention: {robust['worst_sample_retention']:.1%}")
+            lines.append(f"    mean retained-base expected error: {robust['mean_sample_error_per_base']:.6g}")
         if recommendation.diagnostics:
             lines.append(
                 "    rationale detail: "
@@ -142,10 +196,15 @@ def render_json(
     profile: DatasetProfile,
     recommendations: list[Recommendation] | None = None,
     evaluation: EvaluationResult | None = None,
+    *,
+    search_summary: dict | None = None,
 ) -> str:
     payload = {"profile": profile.to_dict()}
     if recommendations is not None:
         payload["recommendations"] = [item.to_dict() for item in recommendations]
+        payload["selection"] = selection_summary(recommendations)
     if evaluation is not None:
         payload["evaluation"] = evaluation.to_dict()
+    if search_summary is not None:
+        payload["search"] = search_summary
     return json.dumps(payload, indent=2)

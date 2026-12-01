@@ -6,6 +6,17 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
+def selection_summary(recommendations) -> dict[str, Any]:
+    """Select only eligible candidates; retain the full candidate list for diagnosis."""
+    eligible = [item for item in recommendations if item.eligibility == "eligible"]
+    winner = max(eligible, key=lambda item: item.score) if eligible else None
+    status = ("selected" if winner else "unverified"
+              if any(item.eligibility == "unverified" for item in recommendations)
+              else "no_admissible_candidate")
+    return {"status": status, "selected_mode": winner.mode if winner else None,
+            "eligible_count": len(eligible), "candidate_count": len(recommendations)}
+
+
 @dataclass(slots=True)
 class DatasetWarning:
     code: str
@@ -15,9 +26,29 @@ class DatasetWarning:
 
 @dataclass(slots=True)
 class AssayContext:
+    marker_type: str = "16S"
     forward_primer: str | None = None
     reverse_primer: str | None = None
     amplicon_length: int | None = None
+    ampwrap_repository_url: str | None = None
+    almaviva_repository_url: str | None = None
+    amplicon_length_max: int | None = None
+    provided_length_basis: str = "input"
+    primer_bases_removed: int = 0
+
+    def __post_init__(self) -> None:
+        for value in (self.amplicon_length, self.amplicon_length_max):
+            if value is not None and (not isinstance(value, int) or value <= 0):
+                raise ValueError("Amplicon lengths must be positive integers.")
+        if self.amplicon_length_max is not None and (
+            self.amplicon_length is None or self.amplicon_length_max < self.amplicon_length
+        ):
+            raise ValueError("Maximum amplicon length requires a nominal length and must be >= it.")
+
+    @property
+    def overlap_length(self) -> int | None:
+        """Conservative length in the same coordinates as the supplied FASTQs."""
+        return self.amplicon_length_max or self.amplicon_length
 
 
 @dataclass(slots=True)
@@ -33,6 +64,7 @@ class ReadSummary:
     quality_value_count: int
     mean_quality: float
     tail_mean_quality: float
+    quality_qscore_values: list[int] = field(default_factory=list)
     cycle_mean_quality: list[float] = field(default_factory=list)
     cycle_quality_p25: list[float] = field(default_factory=list)
 
@@ -48,6 +80,7 @@ class DatasetProfile:
     sample_names: list[str] = field(default_factory=list)
     pairing_complete: bool = False
     quality_encoding: str | None = None
+    quality_profile_type: str = "unknown"
     forward_summary: ReadSummary | None = None
     reverse_summary: ReadSummary | None = None
     assay: AssayContext | None = None
@@ -70,7 +103,7 @@ class Recommendation:
     reverse_max_expected_error: float
     estimated_retention: float
     effective_retention: float
-    estimated_overlap: int
+    estimated_overlap: int | None
     score: float
     rationale: str
     overlap_margin: int | None = None
@@ -81,6 +114,9 @@ class Recommendation:
     overlap_score_bonus: float | None = None
     expected_error_penalty: float | None = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    eligibility: str = "unverified"
+    exclusion_reasons: list[str] = field(default_factory=list)
+    score_components: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,6 +139,11 @@ class EvaluationResult:
     expected_error_penalty: float
     quality_verdict: str
     warnings: list[str] = field(default_factory=list)
+    comparison: dict[str, Any] = field(default_factory=dict)
+    retention_diagnostics: dict[str, Any] = field(default_factory=dict)
+    eligibility: str = "unverified"
+    exclusion_reasons: list[str] = field(default_factory=list)
+    score_components: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

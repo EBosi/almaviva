@@ -13,6 +13,7 @@ import re
 
 from .config import DEFAULT_FASTQ_SAMPLE_READS, DEFAULT_TAIL_WINDOW
 from .models import DatasetProfile, DatasetWarning, ReadSummary
+from .quality_profiles import is_plausibly_illumina_binned_qscores
 
 FASTQ_SUFFIXES = (
     ".fastq",
@@ -70,13 +71,36 @@ def _percentile(values: list[int], percentile: float) -> float:
 def _is_binned_quality(summaries: list[ReadSummary]) -> bool:
     if not summaries:
         return False
-    quality_value_counts = [summary.quality_value_count for summary in summaries]
-    if not quality_value_counts:
+    observed_qscores = sorted(
+        {qscore for summary in summaries for qscore in summary.quality_qscore_values}
+    )
+    if not observed_qscores:
         return False
-    return max(quality_value_counts) <= 8
+    if max(summary.quality_value_count for summary in summaries) > 8:
+        return False
+    return is_plausibly_illumina_binned_qscores(observed_qscores)
 
 
-def _sample_read_summary(file_paths: list[Path], *, sample_reads: int) -> ReadSummary | None:
+def _detect_quality_profile_type(
+    file_paths: list[Path],
+    *,
+    quality_encoding: str | None,
+    quality_binned: bool,
+) -> str:
+    joined_names = " ".join(path.name.lower() for path in file_paths)
+    if "aviti" in joined_names or "elembio" in joined_names:
+        return "aviti"
+    if quality_encoding == "phred33" and quality_binned:
+        return "illumina_binned"
+    if quality_encoding == "phred33":
+        return "illumina_standard"
+    if quality_encoding == "phred64":
+        return "legacy_phred64"
+    return "unknown"
+
+
+def _sample_read_summary(file_paths: list[Path], *, sample_reads: int,
+                         quality_encoding: str = "auto") -> ReadSummary | None:
     if not file_paths:
         return None
 
@@ -106,7 +130,13 @@ def _sample_read_summary(file_paths: list[Path], *, sample_reads: int) -> ReadSu
                 plus = handle.readline()
                 quality = handle.readline().rstrip("\n")
 
-                if not plus or len(sequence) != len(quality):
+                if (
+                    not header.startswith("@")
+                    or not plus.startswith("+")
+                    or not sequence
+                    or len(sequence) != len(quality)
+                    or any(not 33 <= ord(symbol) <= 126 for symbol in quality)
+                ):
                     raise ValueError(f"Malformed FASTQ record detected in {file_path}")
 
                 read_length = len(sequence)
@@ -152,7 +182,8 @@ def _sample_read_summary(file_paths: list[Path], *, sample_reads: int) -> ReadSu
         quality_ascii_min = 0
         quality_ascii_max = 0
 
-    quality_encoding = _guess_quality_encoding(quality_ascii_min, quality_ascii_max)
+    if quality_encoding == "auto":
+        quality_encoding = _guess_quality_encoding(quality_ascii_min, quality_ascii_max)
     quality_offset = 33 if quality_encoding == "phred33" else 64 if quality_encoding == "phred64" else 0
     mean_quality = (quality_sum / quality_bases) - quality_offset if quality_bases else 0.0
     tail_mean_quality = (
@@ -166,6 +197,7 @@ def _sample_read_summary(file_paths: list[Path], *, sample_reads: int) -> ReadSu
     cycle_quality_p25 = [
         _percentile(values, 0.25) - quality_offset for values in cycle_quality_values if values
     ]
+    quality_qscore_values = sorted(max(value - quality_offset, 0) for value in observed_quality_values)
 
     return ReadSummary(
         file_count=len(file_paths),
@@ -177,6 +209,7 @@ def _sample_read_summary(file_paths: list[Path], *, sample_reads: int) -> ReadSu
         quality_ascii_max=quality_ascii_max,
         quality_encoding=quality_encoding,
         quality_value_count=len(observed_quality_values),
+        quality_qscore_values=quality_qscore_values,
         mean_quality=mean_quality,
         tail_mean_quality=tail_mean_quality,
         cycle_mean_quality=cycle_mean_quality,
@@ -189,7 +222,12 @@ def infer_profile(
     *,
     primers_already_trimmed: bool = False,
     sample_reads: int = DEFAULT_FASTQ_SAMPLE_READS,
+    quality_encoding: str = "auto",
 ) -> DatasetProfile:
+    if quality_encoding not in {"auto", "phred33", "phred64"}:
+        raise ValueError("Unsupported quality encoding.")
+    if sample_reads <= 0:
+        raise ValueError("sample_reads must be greater than zero.")
     fastq_files = find_fastq_files(input_path)
     if not fastq_files:
         raise ValueError("No FASTQ files found in the input directory.")
@@ -199,9 +237,33 @@ def infer_profile(
     reverse_files = [path for path, parsed in parsed_pairs if parsed and parsed[1] == "2"]
     paired = bool(forward_files and reverse_files)
     sample_names = sorted({parsed[0] for _, parsed in parsed_pairs if parsed is not None})
-    pairing_complete = paired and len(forward_files) == len(reverse_files)
+    # Include lane/chunk suffixes: equal file counts alone do not establish pairing.
+    pair_keys = {"1": Counter(), "2": Counter()}
+    for path, parsed in parsed_pairs:
+        if parsed is not None:
+            match = PAIR_PATTERN.search(path.name)
+            assert match is not None
+            key = path.name[:match.start(2)] + "?" + path.name[match.end(2):]
+            pair_keys[parsed[1]][key] += 1
+    pairing_complete = (
+        paired
+        and pair_keys["1"] == pair_keys["2"]
+        and all(parsed is not None for _, parsed in parsed_pairs)
+    )
 
     warnings: list[DatasetWarning] = []
+    if paired and pair_keys["1"] != pair_keys["2"]:
+        warnings.append(DatasetWarning(
+            code="mismatched_pairs",
+            message="Forward and reverse filenames do not identify matching sample/lane/chunk pairs.",
+            severity="error",
+        ))
+    if any(parsed is None for _, parsed in parsed_pairs):
+        warnings.append(DatasetWarning(
+            code="unrecognized_fastq_names",
+            message="Some FASTQ filenames have no recognized R1/R2 direction and were not profiled.",
+            severity="error",
+        ))
     if len(forward_files) != len(reverse_files):
         warnings.append(
             DatasetWarning(
@@ -218,8 +280,8 @@ def infer_profile(
             )
         )
 
-    forward_summary = _sample_read_summary(forward_files, sample_reads=sample_reads)
-    reverse_summary = _sample_read_summary(reverse_files, sample_reads=sample_reads)
+    forward_summary = _sample_read_summary(forward_files, sample_reads=sample_reads, quality_encoding=quality_encoding)
+    reverse_summary = _sample_read_summary(reverse_files, sample_reads=sample_reads, quality_encoding=quality_encoding)
     summaries = [item for item in [forward_summary, reverse_summary] if item is not None]
 
     if summaries:
@@ -228,11 +290,17 @@ def infer_profile(
         quality_encodings = {item.quality_encoding for item in summaries}
         quality_encoding = quality_encodings.pop() if len(quality_encodings) == 1 else "mixed"
         quality_binned = _is_binned_quality(summaries)
+        quality_profile_type = _detect_quality_profile_type(
+            fastq_files,
+            quality_encoding=quality_encoding,
+            quality_binned=quality_binned,
+        )
     else:
         read_length_min = 0
         read_length_max = 0
         quality_encoding = None
         quality_binned = False
+        quality_profile_type = "unknown"
 
     profile = DatasetProfile(
         sample_count=(
@@ -248,6 +316,7 @@ def infer_profile(
         sample_names=sample_names,
         pairing_complete=pairing_complete,
         quality_encoding=quality_encoding,
+        quality_profile_type=quality_profile_type,
         forward_summary=forward_summary,
         reverse_summary=reverse_summary,
         quality_binned=quality_binned,
